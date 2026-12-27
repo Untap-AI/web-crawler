@@ -1,5 +1,6 @@
 """Email one summary of the last 7 days of crawler runs. --print shows it instead."""
 
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -8,7 +9,8 @@ from sendgrid import SendGridAPIClient
 from sendgrid.helpers.mail import Mail
 
 from run_all import CONFIG_DIR
-from run_history import read_runs
+from run_history import STATE_DIR, read_runs
+from sitecrawl.quality import score_company
 
 
 def summarize_crawler(name, since):
@@ -29,6 +31,25 @@ def summarize_crawler(name, since):
     return runs[-1]["status"] == "ok", "\n".join(lines)
 
 
+def describe_quality(env_file):
+    """Say how many sample questions the bot could answer."""
+    snapshot = STATE_DIR / f"{env_file.stem}.chunks.json"
+
+    if not snapshot.exists():
+        return "    no published data to score"
+
+    try:
+        answered, asked, missed = score_company(dotenv_values(env_file), json.loads(snapshot.read_text()))
+    except Exception as error:
+        # One company's failed score must not stop the whole report.
+        return f"    could not score answers: {str(error)[:200]}"
+
+    lines = [f"    answers found for {answered} of {asked} sample questions"]
+    lines += [f"    missed: {question}" for question in missed[:5]]
+
+    return "\n".join(lines)
+
+
 def main():
     since = datetime.now(timezone.utc) - timedelta(days=7)
     env_files = sorted(CONFIG_DIR.glob("*.env"))
@@ -36,7 +57,11 @@ def main():
     broken_count = sum(not is_healthy for is_healthy, _ in summaries)
     headline = f"{broken_count} need attention" if broken_count else "all healthy"
     subject = f"Web crawlers weekly: {headline}"
-    body = "\n\n".join(text for _, text in summaries)
+    sections = [
+        f"{text}\n{describe_quality(env_file)}"
+        for env_file, (_, text) in zip(env_files, summaries)
+    ]
+    body = "\n\n".join(sections)
 
     if "--print" in sys.argv:
         print(subject, body, sep="\n\n")

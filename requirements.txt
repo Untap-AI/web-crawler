@@ -13,3 +13,7 @@ beautifulsoup4~=4.12.0  # For HTML parsing
 
 # Vector embeddings
 openai>=1.68.2,<2.0.0
+# HTTP crawler
+curl_cffi>=0.13
+markdownify>=1.0
+lxml>=5.0
