@@ -160,7 +160,7 @@ def _select_links(root_result, start_url: str, limit: int) -> list:
 
 
 def _build_browser_config(config: CrawlerConfig) -> BrowserConfig:
-    from crawler.crawl import build_proxy_config
+    from crawler.proxy import build_proxy_config
 
     browser_config = BrowserConfig(
         browser_type=config.browser_type,

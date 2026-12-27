@@ -2,12 +2,7 @@
 crawl4ai~=0.6.0
 python-dotenv~=1.0.0
 upstash-vector~=0.8.0
-langchain~=0.3.0
-langchain-experimental~=0.3.0
-langchain-openai~=0.3.0
 playwright~=1.49.0
-asyncio~=3.4.0
-requests~=2.31.0  # For IP checking and HTTP requests
 sendgrid~=6.10.0  # For email notifications
 beautifulsoup4~=4.12.0  # For HTML parsing
 
