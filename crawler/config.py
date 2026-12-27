@@ -56,7 +56,7 @@ class CrawlerConfig:
     chunk_threshold_pct: float = 20.0  # Default 20% threshold
 
     # LLM settings
-    llm_provider: str = "openai/gpt-4.1-nano"
+    llm_provider: str = "openai/gpt-6-luna"
     llm_instruction: str = """
         You are an assistant who is an expert at filtering content extracted from websites. You are given a page from a website.
         Your task is to extract ONLY substantive content that provides real value to customers visiting the website.
@@ -91,9 +91,9 @@ class CrawlerConfig:
     buffer_size: int = 3
 
     # Summarization parameters
-    summary_model_name: str = "gpt-4.1-nano"
+    summary_model_name: str = "gpt-6-luna"
     summary_temperature: float = 0.3
-    # gpt-4.1-nano, I/O-bound. At depth 1 x 100 pages this is ~500 calls, and
+    # The summary model is I/O-bound. At depth 1 x 100 pages this is ~500 calls, and
     # 10-wide made summarization the second-biggest chunk of wall clock.
     summary_max_workers: int = 24
 

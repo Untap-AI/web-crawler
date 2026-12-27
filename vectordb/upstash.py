@@ -12,7 +12,7 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from upstash_vector import Index
 from upstash_vector.types import Data
@@ -69,6 +69,21 @@ class UpstashUploader:
         ascii_str = normalized.encode("ASCII", "ignore").decode("ASCII")
         sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", ascii_str)
         return sanitized
+
+    def count_records(self) -> int:
+        """Count the crawler's records in this namespace."""
+        total, cursor = 0, ""
+        while True:
+            res = self.index.range(
+                cursor=cursor,
+                prefix=self.chunk_id_prefix,
+                limit=100,
+                namespace=self.namespace,
+            )
+            total += len(res.vectors)
+            cursor = res.next_cursor
+            if not cursor:
+                return total
 
     def upsert_records(self, records) -> int:
         """
@@ -132,25 +147,18 @@ class UpstashUploader:
             logger.error(f"Error during Upstash upsert: {e}")
             raise
 
-    def delete_older_than_retention_period(self) -> int:
+    def delete_uploaded_before(self, cutoff: datetime) -> int:
         """
         Delete records under this namespace whose id starts with the chunk
-        prefix and whose ``upload_timestamp`` metadata is older than the
-        retention period. Returns the number of deleted records.
+        prefix and whose ``upload_timestamp`` metadata is before the cutoff.
+        Returns the number of deleted records.
         """
         if not self.delete_old_records:
             logger.info("Record deletion is disabled, skipping.")
             return 0
 
         try:
-            retention_threshold = datetime.now() - timedelta(
-                hours=self.record_retention_hours
-            )
-            logger.info(
-                f"Deleting Upstash records older than "
-                f"{self.record_retention_hours} hours "
-                f"(threshold {retention_threshold.isoformat()})"
-            )
+            logger.info(f"Deleting Upstash records from before {cutoff.isoformat()}")
 
             # Scan the namespace by prefix, collecting stale ids across all pages
             # first, then delete — avoids mutating the set mid-pagination.
@@ -171,7 +179,7 @@ class UpstashUploader:
                         logger.warning(f"Vector {v.id} has no upload_timestamp metadata")
                         continue
                     try:
-                        if datetime.fromisoformat(upload_timestamp) < retention_threshold:
+                        if datetime.fromisoformat(upload_timestamp) < cutoff:
                             old_vector_ids.append(v.id)
                     except (ValueError, TypeError) as e:
                         logger.warning(
@@ -192,8 +200,7 @@ class UpstashUploader:
                 total_deleted += len(batch)
 
             logger.info(
-                f"Successfully deleted {total_deleted} Upstash vectors older than "
-                f"{self.record_retention_hours} hours"
+                f"Successfully deleted {total_deleted} old Upstash vectors"
             )
             return total_deleted
 

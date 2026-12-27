@@ -210,7 +210,10 @@ async def crawl(config: CrawlerConfig = None):
         # crawl4ai's async pipeline (see crawl_url below).
         chunk_token_threshold=config.chunk_token_threshold,
         overlap_rate=config.overlap_rate,
-        extra_args={"timeout": config.llm_timeout},
+        extra_args={
+            "timeout": config.llm_timeout,
+            "extra_body": {"reasoning_effort": "none"},
+        },
         verbose=config.verbose,
     )
 
@@ -459,6 +462,15 @@ async def crawl(config: CrawlerConfig = None):
             all_results.append(results)
 
     print(f"Crawling complete. Retrieved {len(all_results)} results.")
+
+    # A crashed browser fails every later page, which looks like an empty site.
+    unloaded_count = sum(
+        getattr(result, "status_code", None) is None for result in all_results
+    )
+    if unloaded_count > len(all_results) * 0.1:
+        raise RuntimeError(
+            f"{unloaded_count} of {len(all_results)} pages never loaded"
+        )
 
     # Debug: Check status codes of all results
     print("Debug: Status codes of all results:")

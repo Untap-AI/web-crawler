@@ -6,12 +6,13 @@ import time
 import os
 from pathlib import Path
 from datetime import datetime
-from sendgrid import SendGridAPIClient
-from sendgrid.helpers.mail import Mail, Email, Content
 from crawler.crawl import crawl
 from chunk_content import chunk_content
 from summary import summarize_content
-from vectordb.upload import upload_chunks
+from summary.summarize_content import client, process_chunk_content
+from crawl4ai.utils import perform_completion_with_backoff
+from vectordb.upload import count_live_records, upload_chunks
+from run_history import is_safe_to_replace, last_good_count, record_run
 from crawler.config import CrawlerConfig
 
 # A piped (non-tty) stdout is block-buffered by default — plain print()
@@ -51,12 +52,15 @@ def format_time(seconds):
         return f"{seconds:.2f}s"
 
 
-async def main(dry_run=False):
+async def main(dry_run=False, accept=False):
     """Main orchestrator function that runs crawler, chunking, summarization,
     and vector store upload in sequence."""
     try:
         # Start timing the entire process
         total_start_time = time.time()
+        history_name = os.environ.get("CRAWLER_NAME", "manual")
+        # The report should not list a failure that a retry fixed.
+        is_last_attempt = os.environ.get("IS_LAST_ATTEMPT", "yes") == "yes"
 
         # Create configuration from environment variables
         config = CrawlerConfig.from_environment()
@@ -67,6 +71,8 @@ async def main(dry_run=False):
 
         logger.info("Starting orchestration process...")
         logger.info(f"Using configuration with {len(config.start_urls)} start URLs")
+
+        check_models(config)
 
         # Run crawler with configuration
         logger.info("Starting crawler...")
@@ -107,64 +113,27 @@ async def main(dry_run=False):
             save_time = time.time() - save_start_time
             logger.info(f"Results saved to folder in {format_time(save_time)}")
         else:
-            # Check if the number of chunks to upload meets the expected threshold
-            should_upload = True
             upload_time = 0
+            last_good = last_good_count(history_name)
+            if last_good is None:
+                last_good = count_live_records(config)
 
-            # Validate chunk count if expected_chunks is configured
-            if config.expected_chunks > 0:
-                min_threshold = (
-                    config.expected_chunks * (100 - config.chunk_threshold_pct) / 100
-                )
-
-                if results_count < min_threshold:
-                    threshold_pct = 100 - config.chunk_threshold_pct
-                    logger.warning(
-                        f"Number of chunks ({results_count}) is below the "
-                        f"minimum threshold ({min_threshold:.0f}, "
-                        f"{threshold_pct:.0f}% of expected "
-                        f"{config.expected_chunks})"
-                    )
-                    should_upload = False
-                    threshold_pct = 100 - config.chunk_threshold_pct
-                    email_subject = "Web Crawler Warning: Below Expected Chunks"
-                    email_message = (
-                        f"The web crawler processed only {results_count} "
-                        f"chunks, which is below the minimum threshold of "
-                        f"{min_threshold:.0f} chunks ({threshold_pct:.0f}% of "
-                        f"expected {config.expected_chunks}).\n\n"
-                        f"Upload has been skipped. Please review the "
-                        f"crawler configuration and data sources."
-                    )
-                    send_email_notification(email_subject, email_message)
-                elif results_count > config.expected_chunks * (
-                    1 + config.chunk_threshold_pct / 100
-                ):
-                    logger.info(
-                        f"Number of chunks ({results_count}) exceeds expected "
-                        f"count ({config.expected_chunks})"
-                    )
-                    # Still upload but send notification
-                    email_subject = "Web Crawler Notice: Above Expected Chunks"
-                    email_message = (
-                        f"The web crawler processed {results_count} chunks, "
-                        f"which exceeds the expected count of "
-                        f"{config.expected_chunks}.\n\n"
-                        f"Upload will proceed normally, but you may "
-                        f"want to review your crawler configuration to ensure "
-                        f"it's working as intended."
-                    )
-                    send_email_notification(email_subject, email_message)
+            should_upload = accept or is_safe_to_replace(results_count, last_good)
 
             if should_upload:
                 upload_start_time = time.time()
                 upload_chunks(summarized_results, config)
                 upload_time = time.time() - upload_start_time
-                logger.info(
-                    f"Upload completed in {format_time(upload_time)}"
-                )
+                logger.info(f"Upload completed in {format_time(upload_time)}")
+                record_run(history_name, "ok", results_count)
             else:
-                logger.warning("Upload skipped due to validation failure")
+                detail = f"last good run had {last_good}; old data kept"
+                logger.warning(f"Only {results_count} chunks, {detail}")
+
+                if is_last_attempt:
+                    record_run(history_name, "held", results_count, detail)
+
+                sys.exit(2)
 
         # Calculate and log the total execution time
         total_time = time.time() - total_start_time
@@ -191,17 +160,26 @@ async def main(dry_run=False):
         total_time = time.time() - total_start_time
         logger.error(f"Orchestration failed after {format_time(total_time)}: {str(e)}")
 
-        try:
-            error_message = (
-                f"The web crawler orchestration process failed after "
-                f"{format_time(total_time)}.\n\n"
-                f"Error: {str(e)}"
-            )
-            send_email_notification("Web Crawler Error: Process Failed", error_message)
-        except Exception as email_error:
-            logger.error(f"Failed to send error notification email: {email_error}")
+        if not dry_run and is_last_attempt:
+            record_run(history_name, "failed", 0, str(e)[:300])
 
         sys.exit(1)
+
+
+def check_models(config):
+    """Make one tiny call to each model, so a dead model stops the run at once."""
+    process_chunk_content(
+        "Open Monday to Friday.",
+        client,
+        config.summary_model_name,
+        config.summary_temperature,
+    )
+    perform_completion_with_backoff(
+        config.llm_provider,
+        "Reply with OK.",
+        os.environ.get("OPENAI_API_KEY"),
+        extra_args={"extra_body": {"reasoning_effort": "none"}},
+    )
 
 
 def save_results_to_folder(results, output_dir="cleaned_output"):
@@ -254,42 +232,6 @@ def save_results_to_folder(results, output_dir="cleaned_output"):
         raise
 
 
-def send_email_notification(subject, message):
-    """Send email notification using SendGrid API.
-
-    Args:
-        subject (str): Email subject
-        message (str): Email message body
-    """
-    try:
-        # Check if SendGrid API key is configured
-        api_key = os.environ.get("SENDGRID_API_KEY")
-        if not api_key:
-            logger.error("SendGrid API key not found in environment variables")
-            return
-
-        # Get email sender and recipient from environment
-        from_email = os.environ.get("NOTIFICATION_EMAIL_FROM", "no-reply@untap-ai.com")
-        to_email = os.environ.get("NOTIFICATION_EMAIL_TO", "contact@untap-ai.com")
-
-        # Create email message
-        email = Mail(
-            from_email=Email(from_email),
-            to_emails=to_email,
-            subject=subject,
-            plain_text_content=Content("text/plain", message),
-        )
-
-        # Send email
-        sg = SendGridAPIClient(api_key=api_key)
-        response = sg.send(email)
-
-        logger.info(f"Email sent with status: {response.status_code}")
-
-    except Exception as e:
-        logger.error(f"Failed to send email: {str(e)}")
-
-
 if __name__ == "__main__":
     # Parse command line arguments
     parser = argparse.ArgumentParser(
@@ -304,6 +246,11 @@ if __name__ == "__main__":
         "--config",
         help="Path to YAML configuration file",
     )
+    parser.add_argument(
+        "--accept",
+        action="store_true",
+        help="Upload even if far fewer chunks than last time (site really shrank)",
+    )
     args = parser.parse_args()
 
     # Load config from file if specified
@@ -317,4 +264,9 @@ if __name__ == "__main__":
             logger.error(f"Error loading config file: {e}")
             sys.exit(1)
 
-    asyncio.run(main(dry_run=args.dry_run if not config else config.dry_run))
+    asyncio.run(
+        main(
+            dry_run=args.dry_run if not config else config.dry_run,
+            accept=args.accept,
+        )
+    )

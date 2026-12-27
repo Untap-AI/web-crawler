@@ -6,6 +6,7 @@ Vector-store upload coordinator. Uploads crawled chunks to Upstash Vector.
 import logging
 import os
 import sys
+from datetime import datetime
 from dotenv import load_dotenv
 
 from vectordb.upstash import UpstashUploader
@@ -28,17 +29,30 @@ def _vector_db_kwargs(config):
 
 
 def _run(uploader, chunks, label):
-    """Delete stale records then upsert the fresh batch."""
-    deleted_count = uploader.delete_older_than_retention_period()
-    logger.info(f"[{label}] Deleted {deleted_count} old records")
+    """Upsert the fresh batch, then delete what it did not replace."""
+    upload_started_at = datetime.now()
 
     upserted_count = uploader.upsert_records(chunks)
     logger.info(f"[{label}] Upserted {upserted_count} records")
+
+    deleted_count = uploader.delete_uploaded_before(upload_started_at)
+    logger.info(f"[{label}] Deleted {deleted_count} old records")
 
     logger.info(
         f"[{label}] Operation complete: {upserted_count} records upserted, "
         f"{deleted_count} old records deleted."
     )
+
+
+def count_live_records(config):
+    """Count what the company's bot is serving now."""
+    uploader = UpstashUploader(
+        os.environ["UPSTASH_VECTOR_REST_URL"],
+        os.environ["UPSTASH_VECTOR_REST_TOKEN"],
+        config.upstash_namespace,
+        **_vector_db_kwargs(config),
+    )
+    return uploader.count_records()
 
 
 def upload_chunks(chunks, config=None):

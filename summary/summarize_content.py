@@ -55,6 +55,7 @@ def summarize_content(chunked_documents: List[Document], config=None):
         max_workers = getattr(config, "summary_max_workers")
 
     processed_results = []
+    error_count = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_chunk = {
@@ -68,6 +69,14 @@ def summarize_content(chunked_documents: List[Document], config=None):
             print(f"Processed chunk from {url} - {status}")
             if processed_chunk is not None:
                 processed_results.append(processed_chunk)
+            if status == "error":
+                error_count += 1
+
+    # A partial result would replace good data with less of it.
+    if error_count > len(chunked_documents) * 0.1:
+        raise RuntimeError(
+            f"{error_count} of {len(chunked_documents)} chunks failed to process"
+        )
 
     return processed_results
 
@@ -158,6 +167,7 @@ def process_chunk_content(
             instructions=system_prompt,
             model=model_name,
             temperature=temperature,
+            reasoning={"effort": "none"},
             text={
                 "format": {
                     "type": "json_schema",
@@ -189,7 +199,7 @@ def process_chunk_content(
 
     except Exception as e:
         print(f"Error processing chunk: {e}")
-        return False, ""
+        raise
 
 def clean_chunk_content(content):
     """
