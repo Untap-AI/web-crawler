@@ -14,9 +14,13 @@ REMOVED_TAGS = ["script", "style", "noscript", "svg", "nav", "form", "iframe", "
 WIDGET_TEXT = re.compile(
     r"accessibility (menu|adjustments|statement)|screen.reader|control-f\d+"
     r"|(accept|manage|reject).{0,20}cookies|skip to (main |primary )?(content|navigation)"
-    r"|^(go to|back to) top$|this field is for validation|^lorem ipsum",
+    r"|^(go to|back to) top$|this field is for validation|^\W*lorem ipsum",
     re.IGNORECASE,
 )
+
+
+# Invisible characters, and page-builder tags such as [vc_row] that a site failed to render.
+LEFTOVER_CODE = re.compile(r"[\u200b-\u200d\ufeff]|\[/?\w+\\?_[^\]]*\]")
 
 
 @dataclass
@@ -98,7 +102,7 @@ def read_page(url, html):
     blocks += describe_products(items)
 
     for block in re.split(r"\n\s*\n+", markdown):
-        text = re.sub(r"[ \t\xa0]+", " ", block).strip()
+        text = re.sub(r"[ \t\xa0]+", " ", LEFTOVER_CODE.sub("", block)).strip()
 
         if text and not WIDGET_TEXT.search(text[:200]):
             blocks.append(text)

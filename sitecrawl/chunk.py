@@ -9,9 +9,14 @@ MAX_CHARACTERS = 1600
 MIN_CHARACTERS = 600
 SHARED_PAGE_SHARE = 0.2
 SHARED_PAGE_MINIMUM = 3
+# On fewer pages than this, a short notice is about those pages: "in-person sales only" on wines.
+SITE_WIDE_SHARE = 0.6
+MAXIMUM_SECTION_NOTICE_WORDS = 30
 SHARED_URL = "site-wide"
 HEADING = re.compile(r"(#{1,6}) +(.+)")
 MINIMUM_WORDS = 15
+MINIMUM_NOTICE_WORDS = 6
+MAXIMUM_NOTICE_WORDS = 120
 # Short text still matters when it holds a price, phone number, email or opening time.
 FACT = re.compile(
     r"\$\s?\d|\d{3}[)\-. ]+\d{3}[-. ]\d{4}|\S+@\S+\.\w+|\b\d{1,2}(:\d\d)?\s?[ap]\.?m\b", re.IGNORECASE
@@ -30,7 +35,13 @@ def find_shared_blocks(pages):
     limit = max(SHARED_PAGE_MINIMUM, len(pages) * SHARED_PAGE_SHARE)
     ordered = dict.fromkeys(block for page in pages for block in page.blocks)
 
-    return [block for block in ordered if page_count[block] > limit]
+    def is_section_notice(block):
+        is_short_notice = MINIMUM_NOTICE_WORDS <= len(block.split()) <= MAXIMUM_SECTION_NOTICE_WORDS
+        is_everywhere = page_count[block] >= len(pages) * SITE_WIDE_SHARE
+
+        return is_short_notice and not is_everywhere and not HEADING.match(block)
+
+    return [block for block in ordered if page_count[block] > limit and not is_section_notice(block)]
 
 
 def split_long(block):
@@ -87,6 +98,21 @@ def chunk_blocks(url, title, blocks):
     return chunks
 
 
+def chunk_shared(site_name, blocks):
+    """Give each site-wide notice its own chunk, so "in-person sales only" is not buried."""
+    label = f"{site_name} (shown on every page)"
+    notices = [
+        block
+        for block in blocks
+        if not HEADING.match(block) and MINIMUM_NOTICE_WORDS <= len(block.split()) <= MAXIMUM_NOTICE_WORDS
+    ]
+    rest = [block for block in blocks if block not in notices]
+
+    return [Chunk(url=SHARED_URL, text=f"{label}\n\n{notice}") for notice in notices] + chunk_blocks(
+        SHARED_URL, label, rest
+    )
+
+
 def chunk_pages(pages):
     shared = find_shared_blocks(pages)
     shared_set = set(shared)
@@ -97,8 +123,7 @@ def chunk_pages(pages):
         chunks += chunk_blocks(page.url, page.title, own_blocks)
 
     if shared:
-        site_name = pages[0].title
-        chunks += chunk_blocks(SHARED_URL, f"{site_name} (shown on every page)", shared)
+        chunks += chunk_shared(pages[0].title, shared)
 
     # The same page is often served at two addresses.
     unique = {}
