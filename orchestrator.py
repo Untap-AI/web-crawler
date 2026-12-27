@@ -1,272 +1,118 @@
-import sys
-import logging
-import asyncio
+"""Crawl one company's site and update its search index. Settings come from the environment.
+
+Exit codes: 0 done, 1 failed, 2 held back because the crawl found far too little.
+"""
+
 import argparse
-import time
+import asyncio
+import json
 import os
-from pathlib import Path
-from datetime import datetime
-from crawler.crawl import crawl
-from chunk_content import chunk_content
-from summary import summarize_content
-from summary.summarize_content import client, process_chunk_content
-from crawl4ai.utils import perform_completion_with_backoff
-from vectordb.upload import count_live_records, upload_chunks
-from run_history import is_safe_to_replace, last_good_count, record_run
-from crawler.config import CrawlerConfig
+import sys
+import time
 
-# A piped (non-tty) stdout is block-buffered by default — plain print()
-# calls throughout this codebase could sit unflushed for 10+ minutes during
-# a slow crawl, hiding real progress from whatever spawned this process
-# (demo-setup pipes stdout straight into its own logger).
+from dotenv import load_dotenv
+
+from run_history import STATE_DIR, is_safe_to_replace, last_good_count, record_run
+from sitecrawl.chunk import chunk_pages
+from sitecrawl.clean import read_page
+from sitecrawl.fetch import fetch_pages
+from sitecrawl.settings import read_settings
+from sitecrawl.store import open_index, sync
+
+# Callers read this output live, so it must not sit in a buffer.
 sys.stdout.reconfigure(line_buffering=True)
-sys.stderr.reconfigure(line_buffering=True)
 
-# Create logs directory if it doesn't exist
-Path("logs").mkdir(exist_ok=True)
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(
-            f'logs/orchestrator_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
-        ),
-        logging.StreamHandler(),
-    ],
-)
-logger = logging.getLogger(__name__)
+GONE_STATUSES = (404, 410)
 
 
-def format_time(seconds):
-    """Format seconds into a human-readable time string."""
-    minutes, seconds = divmod(seconds, 60)
-    hours, minutes = divmod(minutes, 60)
+def update_missing(name, gone_urls):
+    """Remember pages that are gone, and return those gone for the first time.
 
-    if hours > 0:
-        return f"{int(hours)}h {int(minutes)}m {seconds:.2f}s"
-    elif minutes > 0:
-        return f"{int(minutes)}m {seconds:.2f}s"
-    else:
-        return f"{seconds:.2f}s"
+    A page that vanishes for one night is usually the site's mistake.
+    """
+    path = STATE_DIR / f"{name}.missing.json"
+    known = set(json.loads(path.read_text())) if path.exists() else set()
+    path.write_text(json.dumps(sorted(gone_urls)))
+
+    return gone_urls - known
 
 
-async def main(dry_run=False, accept=False):
-    """Main orchestrator function that runs crawler, chunking, summarization,
-    and vector store upload in sequence."""
+def crawl():
+    settings = read_settings()
+    html_by_url, failures = asyncio.run(fetch_pages(settings))
+    pages = [read_page(url, html) for url, html in html_by_url.items()]
+    chunks = chunk_pages([page for page in pages if page is not None])
+    print(f"{len(html_by_url)} pages, {len(failures)} failed, {len(chunks)} chunks")
+
+    return settings, chunks, set(html_by_url), failures
+
+
+def publish(name, settings, chunks, fetched_urls, failures):
+    index = open_index()
+    snapshot_path = STATE_DIR / f"{name}.chunks.json"
+    previous_urls = set()
+
+    if snapshot_path.exists():
+        previous_urls = {chunk["url"] for chunk in json.loads(snapshot_path.read_text())}
+
+    unlinked = previous_urls - fetched_urls - set(failures) - {"site-wide"}
+    gone = {url for url, reason in failures.items() if reason in GONE_STATUSES} | unlinked
+    unreachable = set(failures) - gone
+    added, deleted = sync(
+        index, settings.namespace, chunks, keep_urls=unreachable | update_missing(name, gone)
+    )
+    snapshot_path.write_text(json.dumps([vars(chunk) for chunk in chunks]))
+
+    return f"{added} added, {deleted} removed"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Save chunks locally, upload nothing")
+    parser.add_argument("--accept", action="store_true", help="Publish even if the site shrank a lot")
+    options = parser.parse_args()
+
+    load_dotenv()
+    started_at = time.time()
+    name = os.environ.get("CRAWLER_NAME") or os.environ.get("UPSTASH_NAMESPACE") or "manual"
+    # The report should not list a failure that a retry fixed.
+    is_last_attempt = os.environ.get("IS_LAST_ATTEMPT", "yes") == "yes"
+    STATE_DIR.mkdir(exist_ok=True)
+
     try:
-        # Start timing the entire process
-        total_start_time = time.time()
-        history_name = os.environ.get("CRAWLER_NAME", "manual")
-        # The report should not list a failure that a retry fixed.
-        is_last_attempt = os.environ.get("IS_LAST_ATTEMPT", "yes") == "yes"
+        settings, chunks, fetched_urls, failures = crawl()
 
-        # Create configuration from environment variables
-        config = CrawlerConfig.from_environment()
+        if options.dry_run:
+            path = STATE_DIR / f"{name}.dry-run.json"
+            path.write_text(json.dumps([vars(chunk) for chunk in chunks], indent=1))
+            print(f"Saved to {path} in {time.time() - started_at:.0f}s")
+            sys.exit(0 if chunks else 1)
 
-        # Override dry_run from command line if specified
-        if dry_run:
-            config.dry_run = True
+        if not settings.namespace:
+            raise ValueError("UPSTASH_NAMESPACE must be set")
 
-        logger.info("Starting orchestration process...")
-        logger.info(f"Using configuration with {len(config.start_urls)} start URLs")
+        last_good = last_good_count(name) or 0
 
-        check_models(config)
+        if not chunks or not (options.accept or is_safe_to_replace(len(chunks), last_good)):
+            detail = f"last good run had {last_good}; old data kept"
+            print(f"Held: only {len(chunks)} chunks, {detail}")
 
-        # Run crawler with configuration
-        logger.info("Starting crawler...")
-        crawl_start_time = time.time()
-        crawling_results = await crawl(config)
-        crawl_time = time.time() - crawl_start_time
-        logger.info(
-            f"Crawling completed with {len(crawling_results)} results "
-            f"in {format_time(crawl_time)}"
-        )
+            if is_last_attempt:
+                record_run(name, "held", len(chunks), detail)
 
-        # Run content chunking on the crawl results with configuration
-        logger.info("Starting content chunking...")
-        chunk_start_time = time.time()
-        chunked_results = chunk_content(crawling_results, config)
-        chunk_time = time.time() - chunk_start_time
-        logger.info(
-            f"Chunking completed with {len(chunked_results)} chunks "
-            f"in {format_time(chunk_time)}"
-        )
+            sys.exit(2)
 
-        # Run summarization with the chunk results and configuration
-        logger.info("Starting content summarization...")
-        summary_start_time = time.time()
-        summarized_results = summarize_content(chunked_results, config)
-        summary_time = time.time() - summary_start_time
-        results_count = len(summarized_results)
-        logger.info(
-            f"Summarization completed with {results_count} results "
-            f"in {format_time(summary_time)}"
-        )
+        detail = publish(name, settings, chunks, fetched_urls, failures)
+        record_run(name, "ok", len(chunks), detail)
+        print(f"Published {name}: {detail} in {time.time() - started_at:.0f}s")
+    except Exception as error:
+        print(f"Failed after {time.time() - started_at:.0f}s: {error}")
 
-        if config.dry_run:
-            # Save the summarized results instead of uploading to the vector store
-            logger.info(f"Saving results to {config.output_dir} folder")
-            save_start_time = time.time()
-            save_results_to_folder(summarized_results, config.output_dir)
-            save_time = time.time() - save_start_time
-            logger.info(f"Results saved to folder in {format_time(save_time)}")
-        else:
-            upload_time = 0
-            last_good = last_good_count(history_name)
-            if last_good is None:
-                last_good = count_live_records(config)
-
-            should_upload = accept or is_safe_to_replace(results_count, last_good)
-
-            if should_upload:
-                upload_start_time = time.time()
-                upload_chunks(summarized_results, config)
-                upload_time = time.time() - upload_start_time
-                logger.info(f"Upload completed in {format_time(upload_time)}")
-                record_run(history_name, "ok", results_count)
-            else:
-                detail = f"last good run had {last_good}; old data kept"
-                logger.warning(f"Only {results_count} chunks, {detail}")
-
-                if is_last_attempt:
-                    record_run(history_name, "held", results_count, detail)
-
-                sys.exit(2)
-
-        # Calculate and log the total execution time
-        total_time = time.time() - total_start_time
-        logger.info(
-            f"Orchestration completed successfully in {format_time(total_time)}"
-        )
-
-        # Print timing summary
-        logger.info("===== Performance Summary =====")
-        logger.info(f"Crawling:      {format_time(crawl_time)}")
-        logger.info(f"Chunking:      {format_time(chunk_time)}")
-        logger.info(f"Summarization: {format_time(summary_time)}")
-        if config.dry_run:
-            logger.info(f"Saving:        {format_time(save_time)}")
-        elif should_upload:
-            logger.info(f"Upload:        {format_time(upload_time)}")
-        else:
-            logger.info("Upload:        Skipped")
-        logger.info(f"Total time:    {format_time(total_time)}")
-        logger.info("=============================")
-
-    except Exception as e:
-        # Calculate execution time even if there's an error
-        total_time = time.time() - total_start_time
-        logger.error(f"Orchestration failed after {format_time(total_time)}: {str(e)}")
-
-        if not dry_run and is_last_attempt:
-            record_run(history_name, "failed", 0, str(e)[:300])
+        if is_last_attempt and not options.dry_run:
+            record_run(name, "failed", 0, str(error)[:300])
 
         sys.exit(1)
 
 
-def check_models(config):
-    """Make one tiny call to each model, so a dead model stops the run at once."""
-    process_chunk_content(
-        "Open Monday to Friday.",
-        client,
-        config.summary_model_name,
-        config.summary_temperature,
-    )
-    perform_completion_with_backoff(
-        config.llm_provider,
-        "Reply with OK.",
-        os.environ.get("OPENAI_API_KEY"),
-        extra_args={"extra_body": {"reasoning_effort": "none"}},
-    )
-
-
-def save_results_to_folder(results, output_dir="cleaned_output"):
-    """Save the chunked results to a folder as simple text files.
-
-    Args:
-        results (list): List of processed chunk results
-        output_dir (str): Directory to save results to
-    """
-    try:
-        # Create the output directory if it doesn't exist
-        output_dir = Path(output_dir)
-        output_dir.mkdir(exist_ok=True)
-
-        # Clear all existing files in the output directory
-        logger.info(f"Clearing existing files in {output_dir}")
-        existing_files = list(output_dir.glob("*.md"))
-        if existing_files:
-            for file in existing_files:
-                try:
-                    file.unlink()
-                except Exception as e:
-                    logger.warning(f"Failed to delete file {file}: {e}")
-            logger.info(f"Removed {len(existing_files)} existing files")
-        else:
-            logger.info("No existing files found to clear")
-
-        print(f"Saving {len(results)} chunks to {output_dir}")
-
-        # Save each result as a simple text file
-        for i, result in enumerate(results):
-            # Get URL for filename
-            page_path = getattr(result, "chunk_name", "unknown")
-            page_path_part = (
-                page_path.split("//")[-1].replace("/", "_").replace(":", "_")
-            )
-
-            # Create filename with index for uniqueness
-            filename = f"{page_path_part}.md"
-            file_path = output_dir / filename
-
-            # Write the content to the file
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(result.markdown)
-
-            logger.info(f"Saved chunk {i+1} to {file_path}")
-
-    except Exception as e:
-        logger.error(f"Error saving chunks to folder: {str(e)}")
-        raise
-
-
 if __name__ == "__main__":
-    # Parse command line arguments
-    parser = argparse.ArgumentParser(
-        description="Run the web crawler orchestration process"
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Save results to folder instead of uploading to the vector store",
-    )
-    parser.add_argument(
-        "--config",
-        help="Path to YAML configuration file",
-    )
-    parser.add_argument(
-        "--accept",
-        action="store_true",
-        help="Upload even if far fewer chunks than last time (site really shrank)",
-    )
-    args = parser.parse_args()
-
-    # Load config from file if specified
-    config = None
-    if args.config:
-        try:
-            config = CrawlerConfig.from_yaml(args.config)
-            if args.dry_run:
-                config.dry_run = True
-        except Exception as e:
-            logger.error(f"Error loading config file: {e}")
-            sys.exit(1)
-
-    asyncio.run(
-        main(
-            dry_run=args.dry_run if not config else config.dry_run,
-            accept=args.accept,
-        )
-    )
+    main()

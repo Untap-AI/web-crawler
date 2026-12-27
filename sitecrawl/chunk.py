@@ -1,0 +1,99 @@
+"""Split pages at their headings, and keep text shared by many pages only once."""
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+MAX_CHARACTERS = 1600
+# A new heading starts a new chunk only once the current one is worth keeping alone.
+MIN_CHARACTERS = 600
+SHARED_PAGE_SHARE = 0.2
+SHARED_PAGE_MINIMUM = 3
+SHARED_URL = "site-wide"
+HEADING = re.compile(r"(#{1,6}) +(.+)")
+
+
+@dataclass
+class Chunk:
+    url: str
+    text: str
+
+
+def find_shared_blocks(pages):
+    """Headers, footers and banners: blocks that appear on many pages, in page order."""
+    page_count = Counter(block for page in pages for block in set(page.blocks))
+    limit = max(SHARED_PAGE_MINIMUM, len(pages) * SHARED_PAGE_SHARE)
+    ordered = dict.fromkeys(block for page in pages for block in page.blocks)
+
+    return [block for block in ordered if page_count[block] > limit]
+
+
+def split_long(block):
+    return [block[start : start + MAX_CHARACTERS] for start in range(0, len(block), MAX_CHARACTERS)]
+
+
+def chunk_blocks(url, title, blocks):
+    chunks = []
+    headings, chunk_headings = {}, []
+    body, size = [], 0
+
+    def close():
+        nonlocal body, size
+        text = "\n\n".join(body)
+
+        # A lone heading answers nothing.
+        if any(not HEADING.match(block) for block in body):
+            label = " > ".join([title, *chunk_headings])
+            chunks.append(Chunk(url=url, text=f"{label}\n\n{text}"))
+
+        body, size = [], 0
+
+    for block in blocks:
+        heading = HEADING.match(block)
+        starts_section = heading is not None and size >= MIN_CHARACTERS
+        is_full = size + len(block) > MAX_CHARACTERS
+
+        if body and (starts_section or is_full):
+            close()
+
+        if heading is not None:
+            level = len(heading[1])
+            headings = {depth: text for depth, text in headings.items() if depth < level}
+            headings[level] = heading[2][:80]
+
+        if not body:
+            chunk_headings = [headings[depth] for depth in sorted(headings)]
+
+        for piece in split_long(block):
+            if body and size + len(piece) > MAX_CHARACTERS:
+                close()
+
+            body.append(piece)
+            size += len(piece)
+
+    if body:
+        close()
+
+    return chunks
+
+
+def chunk_pages(pages):
+    shared = find_shared_blocks(pages)
+    shared_set = set(shared)
+    chunks = []
+
+    for page in pages:
+        own_blocks = [block for block in page.blocks if block not in shared_set]
+        chunks += chunk_blocks(page.url, page.title, own_blocks)
+
+    if shared:
+        site_name = pages[0].title
+        chunks += chunk_blocks(SHARED_URL, f"{site_name} (shown on every page)", shared)
+
+    # The same page is often served at two addresses.
+    unique = {}
+
+    for chunk in chunks:
+        unique.setdefault(chunk.text, chunk)
+
+    return list(unique.values())

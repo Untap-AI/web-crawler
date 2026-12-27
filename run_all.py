@@ -19,7 +19,7 @@ from run_history import STATE_DIR, record_run
 
 PROJECT = Path(__file__).parent
 CONFIG_DIR = Path.home() / ".config/web-crawlers"
-TIMEOUT_SECONDS = 2 * 60 * 60
+TIMEOUT_SECONDS = 30 * 60
 MAX_ATTEMPTS = 3
 CRAWLERS_AT_ONCE = 3
 
@@ -28,7 +28,6 @@ def run_attempt(env_file, is_dry_run, is_last_attempt):
     name = env_file.stem
     env = {**os.environ, **dotenv_values(env_file), "CRAWLER_NAME": name}
     env["IS_LAST_ATTEMPT"] = "yes" if is_last_attempt else "no"
-    env["OUTPUT_DIR"] = str(STATE_DIR / f"dry-run-{name}")
     command = [sys.executable, "orchestrator.py"]
 
     if is_dry_run:
@@ -43,7 +42,7 @@ def run_attempt(env_file, is_dry_run, is_last_attempt):
             )
         except subprocess.TimeoutExpired:
             if not is_dry_run and is_last_attempt:
-                record_run(name, "failed", 0, "timed out after 2 hours")
+                record_run(name, "failed", 0, "timed out after 30 minutes")
             return False
 
     return result.returncode == 0
@@ -52,7 +51,7 @@ def run_attempt(env_file, is_dry_run, is_last_attempt):
 def run_crawler(env_file, is_dry_run):
     (PROJECT / "logs" / f"{env_file.stem}.log").unlink(missing_ok=True)
 
-    # The browser sometimes crashes partway; a fresh start usually works.
+    # Sites have bad minutes; a fresh start usually works.
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if run_attempt(env_file, is_dry_run, attempt == MAX_ATTEMPTS):
             print(f"{env_file.stem} ok on attempt {attempt}", flush=True)
