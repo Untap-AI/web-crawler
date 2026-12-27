@@ -11,6 +11,11 @@ SHARED_PAGE_SHARE = 0.2
 SHARED_PAGE_MINIMUM = 3
 SHARED_URL = "site-wide"
 HEADING = re.compile(r"(#{1,6}) +(.+)")
+MINIMUM_WORDS = 15
+# Short text still matters when it holds a price, phone number, email or opening time.
+FACT = re.compile(
+    r"\$\s?\d|\d{3}[)\-. ]+\d{3}[-. ]\d{4}|\S+@\S+\.\w+|\b\d{1,2}(:\d\d)?\s?[ap]\.?m\b", re.IGNORECASE
+)
 
 
 @dataclass
@@ -32,6 +37,12 @@ def split_long(block):
     return [block[start : start + MAX_CHARACTERS] for start in range(0, len(block), MAX_CHARACTERS)]
 
 
+def is_worth_keeping(body):
+    """Headings alone, "Start now" buttons and slider stubs answer nothing."""
+    text = " ".join(block for block in body if not HEADING.match(block))
+    return len(text.split()) >= MINIMUM_WORDS or FACT.search(text) is not None
+
+
 def chunk_blocks(url, title, blocks):
     chunks = []
     headings, chunk_headings = {}, []
@@ -41,8 +52,7 @@ def chunk_blocks(url, title, blocks):
         nonlocal body, size
         text = "\n\n".join(body)
 
-        # A lone heading answers nothing.
-        if any(not HEADING.match(block) for block in body):
+        if is_worth_keeping(body):
             label = " > ".join([title, *chunk_headings])
             chunks.append(Chunk(url=url, text=f"{label}\n\n{text}"))
 

@@ -14,7 +14,7 @@ MAX_BROWSER_PAGES = 40
 
 # Archive, shop-session and system pages repeat other pages or say nothing.
 SKIPPED_PATHS = re.compile(
-    r"/(tag|author|category|feed|cart|checkout|my-account|login|wp-[a-z]+|_api|cdn-cgi)(/|$)"
+    r"/(tag|author|slider|category|feed|cart|checkout|my-account|login|wp-[a-z]+|_api|cdn-cgi)(/|$)"
     r"|\.(jpe?g|png|gif|webp|svg|pdf|zip|mp4|mp3|xml|json|css|js|ico)$",
     re.IGNORECASE,
 )

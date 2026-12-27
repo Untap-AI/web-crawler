@@ -14,7 +14,7 @@ REMOVED_TAGS = ["script", "style", "noscript", "svg", "nav", "form", "iframe", "
 WIDGET_TEXT = re.compile(
     r"accessibility (menu|adjustments|statement)|screen.reader|control-f\d+"
     r"|(accept|manage|reject).{0,20}cookies|skip to (main |primary )?(content|navigation)"
-    r"|^(go to|back to) top$|this field is for validation",
+    r"|^(go to|back to) top$|this field is for validation|^lorem ipsum",
     re.IGNORECASE,
 )
 
