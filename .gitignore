@@ -89,3 +89,4 @@ pinecone_data/
 # Project specific
 crawler/winery_content/
 vectordb/processed_content/
+state/

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.peyton.web-crawlers.nightly</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/Peyton/Projects/web-crawler-local/venv/bin/python</string>
+		<string>run_all.py</string>
+		<string>--midnight-only</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/Users/Peyton/Projects/web-crawler-local/logs/nightly.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/Peyton/Projects/web-crawler-local/logs/nightly.log</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict>
+			<key>Hour</key>
+			<integer>16</integer>
+			<key>Minute</key>
+			<integer>0</integer>
+		</dict>
+		<dict>
+			<key>Hour</key>
+			<integer>17</integer>
+			<key>Minute</key>
+			<integer>0</integer>
+		</dict>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/Peyton/Projects/web-crawler-local</string>
+</dict>
+</plist>
